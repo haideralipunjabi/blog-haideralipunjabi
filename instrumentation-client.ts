@@ -7,6 +7,23 @@ import * as Sentry from '@sentry/nextjs'
 Sentry.init({
   dsn: 'https://2e39a005f4115f4e692c2020bec1f955@o4506478515453952.ingest.us.sentry.io/4508341667430400',
 
+  // Collect no more than Sentry v8 did by default; v11 otherwise adds user info, request bodies and more
+  dataCollection: {
+    userInfo: false,
+    cookies: false,
+    httpHeaders: {
+      request: { deny: ['forwarded', '-ip', 'remote-', 'via', '-user'] },
+      response: { deny: ['forwarded', '-ip', 'remote-', 'via', '-user'] },
+    },
+    httpBodies: [],
+    urlQueryParams: { deny: ['forwarded', '-ip', 'remote-', 'via', '-user'] },
+    genAI: { inputs: false, outputs: false },
+    databaseQueryData: false,
+    queues: false,
+    graphQL: { document: true, variables: false },
+    frameContextLines: 7,
+  },
+
   // Add optional integrations for additional features
   // integrations: [Sentry.replayIntegration()],
 
@@ -24,3 +41,5 @@ Sentry.init({
   // Setting this option to true will print useful information to the console while you're setting up Sentry.
   debug: false,
 })
+
+export const onRouterTransitionStart = Sentry.captureRouterTransitionStart

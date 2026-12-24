@@ -1,10 +1,13 @@
 import rehypePrism from 'rehype-prism-plus'
 import Markdown from 'react-markdown'
 const getContents = async (repo, file, lang, showLineNumbers, subLines) => {
-  const response = await fetch(`https://api.github.com/repos/${repo}/contents/${file}`)
-  const data = await response.json()
-  const buffer = Buffer.from(data['content'], 'base64')
-  let text = buffer.toString()
+  // The raw host is not subject to the GitHub API's limit of 60 anonymous requests per hour
+  const url = `https://raw.githubusercontent.com/${repo}/HEAD/${file}`
+  const response = await fetch(url)
+  if (!response.ok) {
+    throw new Error(`Could not load ${url}: ${response.status} ${response.statusText}`)
+  }
+  let text = await response.text()
   let start = 1
   let end = -1
   if (subLines) {

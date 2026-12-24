@@ -148,6 +148,8 @@ export const Authors = defineDocumentType(() => ({
 
 export default makeSource({
   contentDirPath: 'data',
+  // The alias is set through `paths` in tsconfig.json; Contentlayer only looks for `baseUrl`
+  disableImportAliasWarning: true,
   documentTypes: [Blog, Authors],
   mdx: {
     cwd: process.cwd(),
