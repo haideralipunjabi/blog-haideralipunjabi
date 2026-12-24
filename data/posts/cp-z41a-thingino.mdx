@@ -1,0 +1,336 @@
+---
+date: '2026-12-24'
+summary: "How I replaced the locked, cloud-tied stock firmware on a CP Plus CP-Z41A pan/tilt camera with open-source Thingino — with no soldering — by booting my own U-Boot from an SD card."
+tags: ["thingino", "ingenic", "t31", "cctv", "firmware", "reverse-engineering"]
+title: "Freeing a CP Plus CP-Z41A camera with Thingino, without soldering"
+images: ["/uploads/cp-z41a-thingino/boot-path.png"]
+---
+
+I have a CP Plus CP-Z41A: a little white pan/tilt Wi-Fi camera that only works
+through a vendor cloud app. I wanted it on my own network, with no cloud, so I
+set out to replace its firmware with [Thingino](https://thingino.com), the
+open-source firmware for Ingenic camera chips.
+
+Two things made it hard. The camera is **locked** — both its bootloader and its
+Linux login want passwords I don't have — and **I can't solder**, which rules
+out the usual trick of clipping onto the memory chip. This is the story of how I
+got in anyway, what finally worked, and the many things that didn't.
+
+> [!WARNING]
+> **Fair warning.** This can permanently break your camera. Every camera is a
+> little different inside, even under the same model name. Back up the original
+> flash before you write anything, and don't do this to a camera you can't
+> afford to lose. Nothing here is affiliated with or endorsed by CP Plus.
+
+---
+
+## The short version: what actually worked
+
+The Ingenic T31 chip has a helpful quirk. When it powers on, a tiny built-in
+program (the "boot ROM") tries to load the bootloader from the flash memory
+chip. **If that read fails, it falls back to loading from an SD card instead** —
+and that fallback can't be password-locked, because it lives in the chip itself.
+
+So the whole plan is: make the flash read fail for a moment at power-on, and the
+chip will run *my* bootloader off an SD card instead of the locked one.
+
+![Normal boot runs the locked stock bootloader from flash. Bridging two flash pins makes that read fail, so the chip boots our bootloader from the SD card instead.](/uploads/cp-z41a-thingino/boot-path.svg)
+
+Making the flash read fail is low-tech: I bridge two of the flash chip's legs
+(pins 5 and 6) with a pair of metal tweezers at the instant I apply power.
+That shorts the data and clock lines just long enough for the read to fail. No
+soldering, no permanent change — I let go a second later.
+
+![The 8-pin flash chip. Pin 1 is marked by the dot; pins 5 and 6 are the top two legs on the left. Bridge them at power-on. The serial pads are on the right.](/uploads/cp-z41a-thingino/flash-pins.jpg)
+
+From there it's four steps:
+
+1. **Build a working SD-boot bootloader** and write it to a microSD card.
+2. **Boot from SD** (with the pin-bridge trick) to get an *unlocked* console, and
+   use it to **back up** the original 8 MB flash to the SD card. This backup is
+   your only way home — don't skip it.
+3. **Build Thingino** for this exact camera and write the 8 MB image to the card.
+4. **Boot from SD once more** and copy that image into the camera's flash.
+
+Power off, remove the card, and the camera boots Thingino. The whole flashing
+loop needs nothing but a 3.3 V USB-to-serial adapter, a microSD card, an SD
+reader, and tweezers.
+
+Here's how the SD card and the camera's flash are laid out:
+
+![The SD card holds our bootloader at sector 34 and an 8 MB image slot at sector 65536. The camera's flash is split into boot, env, backup, kernel, a read-only system, and a small settings area.](/uploads/cp-z41a-thingino/storage-layout.svg)
+
+If you just want the files — the camera profile, the flash-chip patch, and the
+bootloader patches — they're in the [companion repository](https://github.com/haideralipunjabi/cp-plus-z41a-thingino). The rest of this post
+is how I got there, including every wrong turn, because the wrong turns are most
+of the work.
+
+---
+
+## The camera
+
+I opened it up and read the chips. Here's the main board and the sensor/lens
+board:
+
+![The main board, built around the Ingenic T31 processor, with the microSD slot at the bottom.](/uploads/cp-z41a-thingino/main-board.jpg)
+
+![The sensor board. The ULN2803LV chip near the top drives the pan/tilt motor coils.](/uploads/cp-z41a-thingino/sensor-board.jpg)
+
+| Part | What it is |
+|---|---|
+| Processor | Ingenic **T31N**, 64 MB RAM |
+| Image sensor | SmartSens **SC3335** (3 MP) |
+| Flash memory | Nor-Mem **NM25Q64EVB**, 8 MB |
+| Wi-Fi | Realtek **RTL8188FU** (a small USB module), 2.4 GHz |
+| Motor drivers | ULN2803LV + HB1601SNL (pan/tilt steppers) |
+| Serial port | three pads marked TX / RX / GND next to the flash chip |
+
+The first useful move with any of these cameras is to **watch the serial boot
+log**. Those three pads next to the flash chip are a serial console. I connected
+a 3.3 V USB-to-serial adapter — its RX to the camera's TX, its TX to the
+camera's RX, grounds together, and crucially **not** its power line — and
+watched the camera talk as it booted.
+
+> [!CAUTION]
+> **3.3 V only.** A 5 V adapter can kill the camera. If yours has a jumper, set
+> it to 3.3 V, and leave the adapter's VCC wire disconnected.
+
+The boot log confirmed every chip above, and showed the bad news too.
+
+---
+
+## Hitting the locks
+
+The serial log gave me two dead ends immediately.
+
+**The bootloader is password-locked.** Normally you tap a key during boot to
+drop into the bootloader's command line. Here, tapping a key just prints a row
+of asterisks and `wait password 10s`, then carries on booting. No password, no
+command line.
+
+**The Linux login is locked too.** The system underneath also asks for a
+username and password. I tried sixteen of the usual factory logins for these
+cameras (`root` with `root`, `12345`, `xmhdipc`, and so on). All sixteen
+failed.
+
+Could I just recover the password? No. It's stored only as a one-way hash on the
+flash chip, and the community's own advice (from the Thingino project) is not to
+bother trying to crack it — go around it instead. So the plan became: get the
+original firmware off the chip some other way, and find an opening that doesn't
+need either password.
+
+---
+
+## The soldering-free idea that didn't work: the flash clip
+
+The classic way to read a flash chip is a cheap programmer called a CH341A with
+a spring clip that grabs the chip's legs. No soldering — just clip and read. I
+had one, and I confirmed its clip delivers a safe 3.3 V. I clipped it on.
+
+The programmer immediately **dropped off the USB bus**. Every time.
+
+The reason is a catch-22 that comes up a lot on these dense little boards:
+
+![The clip powers the flash chip, but that same power line also feeds the rest of the camera, which draws far more than the little programmer can supply.](/uploads/cp-z41a-thingino/ch341a-problem.svg)
+
+To read the chip, the clip has to power it. But the chip's power pin is wired to
+the same rail as the whole camera, so powering the chip tries to power the
+entire board — the processor, the memory, everything. The little programmer
+can't supply that much, its voltage collapses, and it resets. I tried a powered
+USB hub and a few other supply tricks; none helped, because the problem isn't
+how much power comes *in*, it's that the clip can't power *just* the flash chip.
+
+The only fixes — lifting a leg of the chip, or desoldering it — need soldering.
+Back to square one, but now certain the clip was a dead end.
+
+---
+
+## Every route, and the one that opened
+
+At this point I mapped out every way into the camera and why each was blocked:
+
+![Six routes failed or needed soldering. The seventh — SD boot with a patched 2013 bootloader — worked.](/uploads/cp-z41a-thingino/routes-tried.svg)
+
+- **Interrupt the stock bootloader** — locked.
+- **Log in to stock Linux** — sixteen logins failed.
+- **Read the flash with a clip** — the programmer browns out (above).
+- **Vendor SD-card update** — the stock bootloader will load firmware from an SD
+  card, but it appears to want signed vendor firmware, so a homemade image
+  doesn't take. (I didn't confirm exactly what it checks.)
+- **USB boot mode** — the chip *does* have a USB recovery mode, but reaching it
+  on this board needs wires soldered to the Wi-Fi module.
+- That left the boot ROM's **SD-card fallback** — the one thing that is both
+  unlocked and reachable with no soldering. This is the trick from the summary
+  at the top: bridge two flash pins at power-on so the flash read fails, and the
+  chip boots from SD.
+
+The fallback itself worked on the very first try — I bridged pins 5 and 6, powered
+on, and saw my own bootloader's banner come up over serial. The boot ROM really
+does fall back to SD on this camera. But *getting a bootloader that runs all the
+way* took most of a day.
+
+---
+
+## Getting a bootloader that actually boots
+
+I needed a small, open bootloader built for this chip to put on the SD card. The
+obvious candidate started, printed its first few lines… and froze every time,
+right after switching the memory clock.
+
+I went down a long debugging path here (even building a version with extra
+status markers, which revealed that the serial output is buffered — so the
+freeze was happening *before* the later text could escape). The short version:
+this old bootloader tree had several bugs on the SD-boot path that its original
+authors never exercised, because they boot from flash, not SD. I ended up fixing
+four things:
+
+1. **Memory setup froze** because the code didn't wait for the clock to settle
+   after changing it. I added short delays. (They're crude busy-wait loops — not
+   pretty, but reliable.)
+2. **The SD card driver was never initialized** on this path — the code called a
+   function pointer that was left empty, and jumped to nothing.
+3. **The loader misread the image** by 12 bytes and didn't copy all of it; I
+   replaced it with a simple, verified sector-by-sector read.
+4. **Large SD transfers hung** the controller, so I capped every transfer to a
+   single block.
+
+I also tried a newer bootloader instead, hoping to skip the old bugs. It
+produced **complete silence** over serial — it never even started, probably
+because the boot ROM expects a different image layout than the one it builds. So
+I went back and fixed the old one. That worked: the camera booted my bootloader
+from SD straight to an **open command line, no password**.
+
+That unlocked console is the whole game. From it I could finally read the flash
+chip directly.
+
+---
+
+## Backing up, then flashing
+
+First, the backup. From the unlocked console I read all 8 MB of the flash into
+memory, wrote it to the SD card, then pulled the card and copied the backup onto
+my PC. I checked it with a checksum so I'd know it was complete. **This file is
+the only way back to stock** — I'm not deliberately keeping it, I'm keeping it
+like a parachute.
+
+> [!IMPORTANT]
+> This backup contains your Wi-Fi password and the camera's cloud keys. Keep it
+> private — don't post it anywhere.
+
+Then I built Thingino for this exact camera. There's no ready-made profile for
+the CP-Z41A, so I made one describing its chips, starting from the closest
+existing camera and correcting the Wi-Fi chip, the flash size, and the memory
+layout. The build produced an 8 MB image.
+
+One snag: Thingino's bootloader couldn't recognize this particular flash chip
+and stopped with `SPI probe failed. Error: -19`. The chip's maker code isn't in
+the bootloader's built-in list, so I added a one-line entry for it. With that
+patch, it booted.
+
+Flashing is the reverse of the backup: write the Thingino image to the SD card,
+boot from SD one more time, and from the console erase the flash and write the
+new image in, reading it back and checking the checksum before trusting it. This
+is the point of no return, so every step is verified:
+
+```text
+MMC read: dev # 0, block # 65536, count 16384 ... 16384 blocks read: OK
+SF: 8388608 bytes @ 0x0 Erased: OK
+SF: 8388608 bytes @ 0x0 Written: OK
+CRC32 for 81000000 ... 817fffff ==> d511f823
+```
+
+That last line is the checksum of what's now on the chip, and it matched the
+image. Power off, pull the card, power on — and the camera came up running
+Thingino, with its own Wi-Fi hotspot and a setup page. **No cloud, no app, no
+soldering.**
+
+To make reflashing painless I later taught the SD bootloader to do the whole
+erase-and-write by itself at power-on, so I didn't need the serial cable at all
+— just swap the card and power-cycle. It's a sharp tool, though: it rewrites the
+flash *every* boot, so it lives behind an explicit opt-in and comes off the card
+the moment it's done.
+
+---
+
+## The problems after it booted
+
+Flashing was not the finish line. A working camera took three more fixes.
+
+### Every setting reset on every reboot
+
+I'd set up Wi-Fi, reboot, and the camera would come back factory-fresh, every
+time. The serial log gave it away: on each boot the bootloader announced a
+**factory reset** and wiped the settings area.
+
+![On each boot the bootloader read GPIO 51 as a pressed reset button and wiped the settings, so nothing I configured survived.](/uploads/cp-z41a-thingino/reset-loop.svg)
+
+My camera profile had a reset-button pin copied from another camera. On *this*
+board that pin reads as if the button is permanently held down, so the bootloader
+thought someone was asking for a factory reset on every single boot. I removed
+the button from the profile, and settings stuck from then on.
+
+### Wi-Fi wouldn't join
+
+The camera kept falling back to its own hotspot instead of joining my network. I
+watched the Wi-Fi negotiation on the console: it reached the final password
+handshake and then dropped back to scanning — the unmistakable sign of a **wrong
+Wi-Fi password**. (Along the way I also learned the setup page can't join a
+*hidden* network; the command line can.) I'd simply typed the password wrong.
+Entering it correctly, it joined and pulled an address right away.
+
+### No full-resolution video
+
+The live view in the web page was blank. Behind it, the camera was fine — the
+sensor worked, and the smaller 640×360 stream was running — but the
+full-resolution 2304×1296 stream couldn't start. It had run out of the memory
+reserved for video.
+
+![The 64 MB of RAM is shared between Linux and video. Moving 3 MB to video let the full-resolution stream start.](/uploads/cp-z41a-thingino/memory-split.svg)
+
+The 64 MB of RAM is split between Linux and the video hardware. The default
+split left video just short. Shifting 3 MB from Linux to video — matching what
+the stock firmware used — got the main stream running, and the web preview came
+to life.
+
+---
+
+## What still doesn't work
+
+I'll be honest about the state of it:
+
+- **Pan/tilt doesn't work.** The stock firmware drives the motors with a
+  proprietary driver that Thingino doesn't have. Making them move is a real
+  project, not a setting, and I haven't done it yet.
+- **Most of the small pins are unverified.** The on-camera controls — IR-cut
+  filter, infrared LEDs, status lights, speaker, reset button — are wired to the
+  processor through numbered pins that differ from camera to camera. Mine are
+  copied from a similar camera and I only partly checked them, so treat them as
+  guesses. Earlier I thought I'd confirmed the night-vision pins by eye; looking
+  closer at the before/after images, the difference was too small to be sure, so
+  I'm marking them unverified rather than claim more than I can show.
+
+If you have this camera and a willingness to probe pins, that's exactly where
+help is needed.
+
+---
+
+## Lessons
+
+- **Watch the serial log first.** Nearly every decision came from reading what
+  the camera says as it boots.
+- **The boot ROM's SD fallback is the no-solder way in** on Ingenic T31 cameras.
+  Bridging the flash's data and clock pins at power-on is enough to trigger it.
+- **A flash clip can't power just the flash** on a dense board — it back-powers
+  the whole thing and browns out the programmer.
+- **Back up before you write,** and verify the backup with a checksum. It's your
+  only way home.
+- **Booting is the easy half.** Persistence, Wi-Fi, and video each needed their
+  own fix afterward.
+
+The camera that used to phone home now sits quietly on my own network, running
+software I can read. For a few evenings and a pair of tweezers, that feels like a
+fair trade.
+
+*Thanks to the [Thingino](https://github.com/themactep/thingino-firmware) and
+[OpenIPC](https://github.com/OpenIPC/u-boot-ingenic) projects, whose work made
+all of this possible.*
